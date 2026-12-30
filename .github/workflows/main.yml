@@ -27,7 +27,7 @@ jobs:
     timeout-minutes: 40
 
     env:
-      SOURCE_ARCHIVE: INFIN8-GamingMode-GitHub-Upload.zip
+      SOURCE_ARCHIVE: INFIN8-GamingMode-Source-Fixed-v3.zip
       SOURCE_DIR: _project_source
       CONFIGURATION: Release
 
