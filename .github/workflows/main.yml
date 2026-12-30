@@ -1,7 +1,6 @@
-
 name: Build and Publish INFIN8 Gaming Mode
 
-on:
+"on":
   push:
     branches:
       - main
@@ -33,75 +32,134 @@ env:
 
 jobs:
   build:
+    name: Build, Test and Package
     runs-on: windows-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Locate project ZIP
-        id: locate-zip
-        run: |
-          $zips = @(Get-ChildItem -Path $env:GITHUB_WORKSPACE -Filter *.zip -Recurse -File |
-            Where-Object { $_.FullName -notmatch '\\bin\\|\\obj\\' } |
-            Sort-Object FullName)
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
 
-          if ($zips.Count -gt 0) {
-            $zipPath = $zips[0].FullName
-            "zip_path=$zipPath" >> $env:GITHUB_OUTPUT
-            Write-Host "Project ZIP: $zipPath"
-          }
-          else {
-            "zip_path=" >> $env:GITHUB_OUTPUT
-            Write-Host "No ZIP found. Using repository root."
-          }
-
-      - name: Extract ZIP and detect project root
+      - name: Detect project source and solution
         id: detect-root
         run: |
-          $zipPath = "${{ steps.locate-zip.outputs.zip_path }}"
+          $workspace = $env:GITHUB_WORKSPACE
 
-          if ($zipPath) {
+          Write-Host "Checking repository for solution..."
+
+          $solutions = @(
+            Get-ChildItem -Path $workspace -Filter $env:SOLUTION_NAME -Recurse -File |
+            Where-Object {
+              $_.FullName -notmatch '\\.git\\|\\bin\\|\\obj\\|\\extracted\\'
+            } |
+            Sort-Object { $_.FullName.Length }
+          )
+
+          if ($solutions.Count -gt 0) {
+            $projectRoot = $solutions[0].DirectoryName
+            Write-Host "Using checked-out repository source."
+          }
+          else {
+            Write-Host "No solution found in checkout. Searching for project ZIP."
+
+            $zips = @(
+              Get-ChildItem -Path $workspace -Filter *.zip -Recurse -File |
+              Where-Object {
+                $_.FullName -notmatch '\\.git\\|\\bin\\|\\obj\\|\\extracted\\'
+              } |
+              Sort-Object FullName
+            )
+
+            if ($zips.Count -eq 0) {
+              throw "No solution or project ZIP found."
+            }
+
             if (Test-Path $env:EXTRACT_DIR) {
               Remove-Item $env:EXTRACT_DIR -Recurse -Force
             }
 
             New-Item -ItemType Directory -Path $env:EXTRACT_DIR -Force | Out-Null
 
-            Expand-Archive -Path $zipPath -DestinationPath $env:EXTRACT_DIR -Force
-            $searchRoot = $env:EXTRACT_DIR
+            Expand-Archive -Path $zips[0].FullName `
+              -DestinationPath $env:EXTRACT_DIR -Force
+
+            $extractedSolutions = @(
+              Get-ChildItem -Path $env:EXTRACT_DIR `
+                -Filter $env:SOLUTION_NAME -Recurse -File |
+              Sort-Object { $_.FullName.Length }
+            )
+
+            if ($extractedSolutions.Count -eq 0) {
+              throw "Solution not found inside project ZIP."
+            }
+
+            $projectRoot = $extractedSolutions[0].DirectoryName
+
+            Write-Host "Using extracted project: $projectRoot"
+
+            # Overlay latest committed source files from repository.
+            foreach ($folder in @("src", "tests", "installer")) {
+              $sourceFolder = Join-Path $workspace $folder
+              $targetFolder = Join-Path $projectRoot $folder
+
+              if (Test-Path $sourceFolder) {
+                Write-Host "Updating extracted folder: $folder"
+
+                New-Item -ItemType Directory `
+                  -Path $targetFolder -Force | Out-Null
+
+                Copy-Item -Path "$sourceFolder\*" `
+                  -Destination $targetFolder `
+                  -Recurse -Force
+              }
+            }
+
+            # Overlay shared build configuration when present.
+            foreach ($file in @(
+              "Directory.Build.props",
+              "Directory.Build.targets",
+              "Directory.Packages.props",
+              "NuGet.config",
+              "global.json"
+            )) {
+              $sourceFile = Join-Path $workspace $file
+
+              if (Test-Path $sourceFile) {
+                Copy-Item -Path $sourceFile `
+                  -Destination $projectRoot -Force
+              }
+            }
           }
-          else {
-            $searchRoot = $env:GITHUB_WORKSPACE
+
+          $solutionPath = Join-Path $projectRoot $env:SOLUTION_NAME
+
+          if (-not (Test-Path $solutionPath)) {
+            throw "Final solution file does not exist: $solutionPath"
           }
 
-          $slns = @(Get-ChildItem -Path $searchRoot -Filter $env:SOLUTION_NAME -Recurse -File |
-            Sort-Object { $_.FullName.Split('\').Length })
+          "PROJECT_ROOT=$projectRoot" >> $env:GITHUB_ENV
 
-          if ($slns.Count -eq 0) {
-            throw "Solution not found: $env:SOLUTION_NAME"
-          }
-
-          $root = $slns[0].DirectoryName
-
-          "PROJECT_ROOT=$root" >> $env:GITHUB_ENV
-
-          $relative = $root.Substring($env:GITHUB_WORKSPACE.Length).TrimStart('\','/')
+          $relative = $projectRoot.Substring($workspace.Length).TrimStart('\','/')
           $relative = $relative -replace '\\','/'
 
           "PROJECT_REL=$relative" >> $env:GITHUB_ENV
 
-          Write-Host "Project root: $root"
+          Write-Host "Final project root: $projectRoot"
+          Write-Host "Final solution: $solutionPath"
 
       - name: Validate solution and project files
         run: |
-          $slnPath = Join-Path $env:PROJECT_ROOT $env:SOLUTION_NAME
+          $solutionPath = Join-Path $env:PROJECT_ROOT $env:SOLUTION_NAME
 
-          if (-not (Test-Path $slnPath)) {
-            throw "Solution not found: $slnPath"
+          if (-not (Test-Path $solutionPath)) {
+            throw "Solution not found."
           }
 
-          $content = Get-Content -Path $slnPath -Raw
+          $content = Get-Content -Path $solutionPath -Raw
           $matches = [regex]::Matches($content, '"([^"]*\.csproj)"')
           $missing = @()
 
@@ -119,11 +177,6 @@ jobs:
           }
 
           Write-Host "Solution and project validation passed."
-
-      - name: Setup .NET SDK
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: ${{ env.DOTNET_VERSION }}
 
       - name: Restore NuGet dependencies
         run: |
@@ -145,13 +198,30 @@ jobs:
 
       - name: Run automated tests
         run: |
-          dotnet test "$env:PROJECT_ROOT\$env:SOLUTION_NAME" `
+          $solution = Join-Path $env:PROJECT_ROOT $env:SOLUTION_NAME
+
+          Write-Host "Test execution 1 of 2"
+
+          dotnet test $solution `
             --configuration $env:CONFIGURATION `
+            --no-build `
             --no-restore `
             --verbosity normal
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Automated tests failed."
+            throw "First test execution failed."
+          }
+
+          Write-Host "Test execution 2 of 2"
+
+          dotnet test $solution `
+            --configuration $env:CONFIGURATION `
+            --no-build `
+            --no-restore `
+            --verbosity normal
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Second test execution failed."
           }
 
       - name: Publish Windows x64 application
@@ -170,13 +240,17 @@ jobs:
           }
 
           if (-not (Test-Path $publishPath)) {
-            throw "Publish directory not created."
+            throw "Publish directory was not created."
           }
 
       - name: Create portable ZIP
         run: |
           $publishPath = Join-Path $env:PROJECT_ROOT $env:PUBLISH_DIR_NAME
           $zipPath = Join-Path $env:PROJECT_ROOT $env:PORTABLE_ZIP_NAME
+
+          if (-not (Test-Path $publishPath)) {
+            throw "Publish output not found."
+          }
 
           if (Test-Path $zipPath) {
             Remove-Item $zipPath -Force
@@ -212,17 +286,23 @@ jobs:
             throw "WiX source not found: $source"
           }
 
+          if (-not (Test-Path $publishPath)) {
+            throw "Application publish directory not found."
+          }
+
           if (Test-Path $wixPublish) {
             Remove-Item $wixPublish -Recurse -Force
           }
 
-          New-Item -ItemType Directory -Path $wixPublish -Force | Out-Null
+          New-Item -ItemType Directory `
+            -Path $wixPublish -Force | Out-Null
 
           Copy-Item -Path "$publishPath\*" `
             -Destination $wixPublish `
             -Recurse -Force
 
           $outputName = $env:MSI_NAME -replace '\.msi$', ''
+          $wixSource = $env:WIX_SOURCE -replace '\\','/'
 
           $project = @(
             '<Project Sdk="WixToolset.Sdk/4.0.0">'
@@ -232,12 +312,13 @@ jobs:
             '    <PlatformTarget>x64</PlatformTarget>'
             '  </PropertyGroup>'
             '  <ItemGroup>'
-            "    <Compile Include=`"$($env:WIX_SOURCE)`" />"
+            "    <Compile Include=`"$wixSource`" />"
             '  </ItemGroup>'
             '</Project>'
           )
 
-          Set-Content -Path $projectPath -Value $project -Encoding UTF8
+          Set-Content -Path $projectPath `
+            -Value $project -Encoding UTF8
 
           Write-Host "WiX project created: $projectPath"
 
@@ -250,27 +331,34 @@ jobs:
             throw "MSI build failed."
           }
 
-      - name: Locate MSI
+      - name: Locate MSI installer
         run: |
-          $msis = @(Get-ChildItem -Path $env:PROJECT_ROOT `
-            -Filter $env:MSI_NAME `
-            -Recurse -File |
-            Where-Object { $_.FullName -notmatch '\\obj\\|\\bin\\' })
+          $msis = @(
+            Get-ChildItem -Path $env:PROJECT_ROOT `
+              -Filter $env:MSI_NAME `
+              -Recurse -File |
+            Where-Object {
+              $_.FullName -notmatch '\\obj\\'
+            }
+          )
 
           if ($msis.Count -eq 0) {
-            throw "MSI installer not found."
+            throw "MSI installer was not produced."
           }
 
           $msi = $msis[0].FullName
 
-          $relative = $msi.Substring($env:GITHUB_WORKSPACE.Length).TrimStart('\','/')
+          $relative = $msi.Substring(
+            $env:GITHUB_WORKSPACE.Length
+          ).TrimStart('\','/')
+
           $relative = $relative -replace '\\','/'
 
           "MSI_REL=$relative" >> $env:GITHUB_ENV
 
           Write-Host "MSI found: $msi"
 
-      - name: Upload Portable ZIP
+      - name: Upload Portable ZIP artifact
         uses: actions/upload-artifact@v4
         with:
           name: INFIN8-GamingMode-Portable-win-x64
@@ -278,7 +366,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload MSI
+      - name: Upload MSI installer artifact
         uses: actions/upload-artifact@v4
         with:
           name: INFIN8-GamingMode-Setup-x64
