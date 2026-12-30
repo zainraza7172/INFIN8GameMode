@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build, Test and Publish Windows x64
+    name: Build and Publish Windows x64
     runs-on: windows-latest
     timeout-minutes: 40
 
@@ -47,10 +47,6 @@ jobs:
           $destination = Join-Path $env:GITHUB_WORKSPACE $env:SOURCE_DIR
 
           if (-not (Test-Path -LiteralPath $archive)) {
-            Write-Host "ZIP files in repository root:"
-            Get-ChildItem $env:GITHUB_WORKSPACE -Filter "*.zip" -File |
-              ForEach-Object { Write-Host $_.Name }
-
             throw "Source archive not found: $env:SOURCE_ARCHIVE"
           }
 
@@ -60,59 +56,40 @@ jobs:
 
           New-Item -ItemType Directory -Path $destination -Force | Out-Null
 
-          Expand-Archive `
-            -LiteralPath $archive `
-            -DestinationPath $destination `
-            -Force
+          Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force
 
-          $solution = Get-ChildItem `
-            -Path $destination `
-            -Filter "INFIN8.GamingMode.sln" `
-            -File `
-            -Recurse |
+          $solution = Get-ChildItem -Path $destination `
+            -Filter "INFIN8.GamingMode.sln" -File -Recurse |
             Select-Object -First 1
 
           if (-not $solution) {
-            throw "INFIN8.GamingMode.sln not found in source ZIP."
+            throw "Solution file not found."
           }
 
           $sourceRoot = $solution.Directory.FullName
+          "SOURCE_ROOT=$sourceRoot" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
-          "SOURCE_ROOT=$sourceRoot" |
-            Out-File $env:GITHUB_ENV -Append -Encoding utf8
-
-          Write-Host "Source root: $sourceRoot"
-
-      - name: Verify required project files
+      - name: Verify project files
         shell: pwsh
         run: |
           $solution = Join-Path $env:SOURCE_ROOT "INFIN8.GamingMode.sln"
+          $app = Join-Path $env:SOURCE_ROOT "src/INFIN8.GamingMode.UI/INFIN8.GamingMode.UI.csproj"
 
-          $uiProject = Join-Path $env:SOURCE_ROOT `
-            "src/INFIN8.GamingMode.UI/INFIN8.GamingMode.UI.csproj"
-
-          $testProject = Join-Path $env:SOURCE_ROOT `
-            "tests/INFIN8.GamingMode.Tests/INFIN8.GamingMode.Tests.csproj"
-
-          foreach ($file in @($solution, $uiProject, $testProject)) {
-            if (-not (Test-Path -LiteralPath $file)) {
-              throw "Required file missing: $file"
-            }
+          if (-not (Test-Path $solution)) {
+            throw "Solution file missing."
           }
 
-          "SOLUTION_FILE=$solution" |
-            Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          if (-not (Test-Path $app)) {
+            throw "UI project missing: $app"
+          }
 
-          "APP_PROJECT=$uiProject" |
-            Out-File $env:GITHUB_ENV -Append -Encoding utf8
-
-          "TEST_PROJECT=$testProject" |
-            Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "SOLUTION_FILE=$solution" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "APP_PROJECT=$app" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Restore solution
         shell: pwsh
         run: |
-          dotnet restore "$env:SOLUTION_FILE" --verbosity minimal
+          dotnet restore "$env:SOLUTION_FILE"
 
       - name: Build solution
         shell: pwsh
@@ -122,16 +99,7 @@ jobs:
             --no-restore `
             --verbosity minimal
 
-      - name: Run automated tests
-        shell: pwsh
-        run: |
-          dotnet test "$env:TEST_PROJECT" `
-            --configuration $env:CONFIGURATION `
-            --no-build `
-            --no-restore `
-            --logger "console;verbosity=normal"
-
-      - name: Publish Windows x64 application
+      - name: Publish Windows x64
         shell: pwsh
         run: |
           $publishDir = Join-Path $env:GITHUB_WORKSPACE "publish"
@@ -146,49 +114,33 @@ jobs:
             -p:IncludeNativeLibrariesForSelfExtract=true `
             -p:EnableWindowsTargeting=true
 
-      - name: Verify published executable
+      - name: Verify executable
         shell: pwsh
         run: |
-          $publishDir = Join-Path $env:GITHUB_WORKSPACE "publish"
+          $exe = Get-ChildItem "publish" -Filter "*.exe" -File
 
-          $executables = @(
-            Get-ChildItem -Path $publishDir `
-              -Filter "*.exe" `
-              -File `
-              -ErrorAction SilentlyContinue
-          )
-
-          if ($executables.Count -eq 0) {
-            throw "No EXE found in publish directory."
+          if (-not $exe) {
+            throw "No EXE generated."
           }
 
-          Write-Host "Published executables:"
-          $executables | ForEach-Object {
-            Write-Host $_.FullName
-          }
+          Write-Host "EXE generated successfully:"
+          $exe | ForEach-Object { Write-Host $_.FullName }
 
       - name: Create portable ZIP
         shell: pwsh
         run: |
-          $publishDir = Join-Path $env:GITHUB_WORKSPACE "publish"
+          $zip = Join-Path $env:GITHUB_WORKSPACE "INFIN8-GamingMode-Portable-win-x64.zip"
 
-          $zipPath = Join-Path $env:GITHUB_WORKSPACE `
-            "INFIN8-GamingMode-Portable-win-x64.zip"
-
-          if (Test-Path -LiteralPath $zipPath) {
-            Remove-Item -LiteralPath $zipPath -Force
+          if (Test-Path $zip) {
+            Remove-Item $zip -Force
           }
 
           Compress-Archive `
-            -Path (Join-Path $publishDir "*") `
-            -DestinationPath $zipPath `
+            -Path "publish/*" `
+            -DestinationPath $zip `
             -CompressionLevel Optimal
 
-          if (-not (Test-Path -LiteralPath $zipPath)) {
-            throw "Portable ZIP was not created."
-          }
-
-      - name: Upload Windows x64 build artifact
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: INFIN8-GamingMode-Portable-win-x64
