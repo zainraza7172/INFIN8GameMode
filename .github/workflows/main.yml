@@ -1,12 +1,12 @@
 name: Build Windows Application
 
-  on:
+on:
     push:
       branches: [ master, main ]
     pull_request:
       branches: [ master, main ]
 
-  jobs:
+jobs:
     build:
       runs-on: windows-latest
 
