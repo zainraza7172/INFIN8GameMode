@@ -1,107 +1,164 @@
-name: Build and Test INFIN8 Gaming Mode
+name: INFIN8 Gaming Mode - Build and Test
 
 on:
   push:
     branches:
       - main
       - master
+
   pull_request:
     branches:
       - main
       - master
+
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: infin8-gaming-mode-${{ github.ref }}
+  group: infin8-build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Restore, Test, Publish (Windows x64)
+    name: Build Windows x64
     runs-on: windows-latest
-    timeout-minutes: 30
-
-    env:
-      SOLUTION_FILE: INFIN8.GamingMode.sln
-      APP_PROJECT: src/INFIN8.GamingMode.App/INFIN8.GamingMode.App.csproj
-      TEST_PROJECT: tests/INFIN8.GamingMode.Tests/INFIN8.GamingMode.Tests.csproj
-      CONFIGURATION: Release
-      DOTNET_VERSION: 10.0.x
+    timeout-minutes: 40
 
     steps:
-      - name: Checkout source
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
       - name: Setup .NET 10
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: ${{ env.DOTNET_VERSION }}
+          dotnet-version: 10.0.x
 
-      - name: Verify repository files
+      - name: Locate and Prepare Source
         shell: pwsh
         run: |
-          $required = @(
-            $env:SOLUTION_FILE,
-            $env:APP_PROJECT,
-            $env:TEST_PROJECT
-          )
+          $ErrorActionPreference = "Stop"
 
-          foreach ($file in $required) {
-            if (-not (Test-Path -LiteralPath $file)) {
-              throw "Required project file not found: $file"
+          $solution = Get-ChildItem $env:GITHUB_WORKSPACE -Filter "*.sln" -File -Recurse |
+            Select-Object -First 1
+
+          if (-not $solution) {
+            $zip = Get-ChildItem $env:GITHUB_WORKSPACE -Filter "*.zip" -File |
+              Where-Object { $_.Name -like "*GamingMode*" } |
+              Select-Object -First 1
+
+            if (-not $zip) {
+              throw "No solution file or GamingMode source ZIP found."
             }
+
+            $extract = Join-Path $env:GITHUB_WORKSPACE "_source"
+            New-Item -ItemType Directory -Force -Path $extract | Out-Null
+            Expand-Archive -LiteralPath $zip.FullName -DestinationPath $extract -Force
+
+            $solution = Get-ChildItem $extract -Filter "*.sln" -File -Recurse |
+              Select-Object -First 1
           }
 
-      - name: Restore solution
-        run: dotnet restore "${{ env.SOLUTION_FILE }}" --verbosity minimal
+          if (-not $solution) {
+            throw "No .sln file found after source extraction."
+          }
 
-      - name: Build solution
-        run: dotnet build "${{ env.SOLUTION_FILE }}" --configuration "${{ env.CONFIGURATION }}" --no-restore --verbosity minimal
+          "SOLUTION_PATH=$($solution.FullName)" |
+            Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Run tests
-        run: dotnet test "${{ env.TEST_PROJECT }}" --configuration "${{ env.CONFIGURATION }}" --no-build --no-restore --logger "console;verbosity=normal"
+          $projects = Get-ChildItem $solution.Directory.FullName -Filter "*.csproj" -File -Recurse
 
-      - name: Publish Windows x64 application
-        run: >-
-          dotnet publish "${{ env.APP_PROJECT }}"
-          --configuration "${{ env.CONFIGURATION }}"
-          --runtime win-x64
-          --self-contained true
-          --no-restore
-          --output "${{ github.workspace }}/publish"
-          -p:PublishSingleFile=true
-          -p:IncludeNativeLibrariesForSelfExtract=true
-          -p:EnableWindowsTargeting=true
+          if (-not $projects) {
+            throw "No C# project files found."
+          }
 
-      - name: Verify publish output
+          Write-Host "Solution: $($solution.FullName)"
+          Write-Host "Projects found:"
+          $projects | ForEach-Object { Write-Host $_.FullName }
+
+          $test = $projects |
+            Where-Object { $_.Name -like "*Tests.csproj" -or $_.DirectoryName -match "tests" } |
+            Select-Object -First 1
+
+          $app = $projects |
+            Where-Object { $_.Name -like "*App.csproj" -or $_.Name -like "*GamingMode.csproj" } |
+            Select-Object -First 1
+
+          if (-not $test) {
+            throw "Test project not found. Check the repository source."
+          }
+
+          if (-not $app) {
+            throw "Application project not found. Check the repository source."
+          }
+
+          "TEST_PROJECT=$($test.FullName)" |
+            Out-File -FilePath $env:GITHUB_ENV -Append
+
+          "APP_PROJECT=$($app.FullName)" |
+            Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Restore Solution
         shell: pwsh
         run: |
-          $exe = Join-Path $env:GITHUB_WORKSPACE "publish/INFIN8.GamingMode.App.exe"
-          if (-not (Test-Path -LiteralPath $exe)) {
-            throw "Publish failed: expected executable not found at $exe"
-          }
+          dotnet restore "$env:SOLUTION_PATH"
 
-      - name: Create portable ZIP
+      - name: Build Solution
         shell: pwsh
         run: |
-          $publishDir = Join-Path $env:GITHUB_WORKSPACE "publish"
-          $zipPath = Join-Path $env:GITHUB_WORKSPACE "INFIN8-GamingMode-Portable-win-x64.zip"
+          dotnet build "$env:SOLUTION_PATH" `
+            --configuration Release `
+            --no-restore
 
-          if (Test-Path -LiteralPath $zipPath) {
-            Remove-Item -LiteralPath $zipPath -Force
+      - name: Run Automated Tests
+        shell: pwsh
+        run: |
+          dotnet test "$env:TEST_PROJECT" `
+            --configuration Release `
+            --no-build `
+            --no-restore `
+            --logger "console;verbosity=normal"
+
+      - name: Publish Windows x64
+        shell: pwsh
+        run: |
+          $output = Join-Path $env:GITHUB_WORKSPACE "publish"
+
+          dotnet publish "$env:APP_PROJECT" `
+            --configuration Release `
+            --runtime win-x64 `
+            --self-contained true `
+            --output "$output" `
+            -p:EnableWindowsTargeting=true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true
+
+      - name: Verify Publish
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem "$env:GITHUB_WORKSPACE/publish" -Filter "*.exe" -File |
+            Select-Object -First 1
+
+          if (-not $exe) {
+            throw "No EXE generated. Publish failed."
           }
 
-          Compress-Archive -Path (Join-Path $publishDir "*") -DestinationPath $zipPath -CompressionLevel Optimal
+          Write-Host "Published EXE: $($exe.FullName)"
 
-      - name: Upload portable application
+      - name: Create Portable ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive `
+            -Path "$env:GITHUB_WORKSPACE/publish/*" `
+            -DestinationPath "$env:GITHUB_WORKSPACE/INFIN8-GamingMode-Portable-win-x64.zip" `
+            -CompressionLevel Optimal `
+            -Force
+
+      - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
           name: INFIN8-GamingMode-Portable-win-x64
-          path: |
-            INFIN8-GamingMode-Portable-win-x64.zip
-            publish/INFIN8.GamingMode.App.exe
+          path: INFIN8-GamingMode-Portable-win-x64.zip
           if-no-files-found: error
           retention-days: 14
