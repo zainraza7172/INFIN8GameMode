@@ -1,184 +1,221 @@
-name: INFIN8 Gaming Mode ZIP Build
+name: Build and Publish INFIN8 Gaming Mode
 
 on:
-push:
-branches:
-- main
-- master
-pull_request:
-branches:
-- main
-- master
-workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
 
- permissions: 
-contents: read
+  pull_request:
+    branches:
+      - main
+      - master
 
- jobs:
-build:
-runs-on: windows-latest
+  workflow_dispatch:
 
-steps:
-  - name: Checkout repository
-    uses: actions/checkout@v4
-
-  - name: Find and extract project ZIP
+defaults:
+  run:
     shell: pwsh
-    run: |
-      $ErrorActionPreference = "Stop"
 
-      $zipFiles = Get-ChildItem -Path $env:GITHUB_WORKSPACE -Filter "*.zip" -File
+env:
+  SOLUTION_NAME: INFIN8.GamingMode.sln
+  DOTNET_VERSION: '10.0.x'
+  CONFIGURATION: Release
+  RUNTIME: win-x64
+  EXTRACT_DIR: ${{ github.workspace }}\extracted
+  PUBLISH_DIR_NAME: publish
+  MSI_OUT_DIR_NAME: msi\publish
+  PORTABLE_ZIP_NAME: INFIN8-GamingMode-Portable-win-x64.zip
+  MSI_NAME: INFIN8-GamingMode-Setup-x64.msi
+  WIX_SOURCE: installer\INFIN8.GamingMode.wxs
+  WIX_PROJECT: INFIN8.GamingMode.Installer.wixproj
 
-      if (-not $zipFiles) {
-        throw "No ZIP file found in repository."
-      }
+jobs:
+  build:
+    runs-on: windows-latest
 
-      $validZip = @()
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      foreach ($zip in $zipFiles) {
-        $archive = [System.IO.Compression.ZipFile]::OpenRead($zip.FullName)
+      - name: Locate project ZIP in repository
+        id: locate-zip
+        run: |
+          $zips = Get-ChildItem -Path $env:GITHUB_WORKSPACE -Filter "*.zip" -Recurse -File |
+            Where-Object { $_.FullName -notmatch '\\bin\\|\\obj\\|\\extracted\\' } |
+            Sort-Object FullName |
+            Select-Object -First 1
 
-        try {
-          $entries = @($archive.Entries | ForEach-Object { $_.FullName })
-
-          $hasSolution = $entries | Where-Object { $_ -match '(^|/)INFIN8\.GamingMode\.sln$' }
-          $hasApp = $entries | Where-Object { $_ -match '(^|/)INFIN8\.GamingMode\.App\.csproj$' }
-
-          if ($hasSolution -and $hasApp) {
-            $validZip += $zip
+          if (-not $zips) {
+            throw "No project ZIP (*.zip) was found in the repository."
           }
-        }
-        finally {
-          $archive.Dispose()
-        }
-      }
 
-      if ($validZip.Count -ne 1) {
-        throw "Expected exactly one valid project ZIP. Found: $($validZip.Count)"
-      }
+          "ZIP_PATH=$($zips.FullName)" >> $env:GITHUB_ENV
+          "zip_path=$($zips.FullName)" >> $env:GITHUB_OUTPUT
 
-      $extractPath = "$env:GITHUB_WORKSPACE\extracted"
+          Write-Host "Using project ZIP: $($zips.FullName)"
 
-      Expand-Archive -LiteralPath $validZip[0].FullName -DestinationPath $extractPath -Force
+      - name: Extract ZIP and detect actual project root
+        id: detect-root
+        run: |
+          if (Test-Path $env:EXTRACT_DIR) {
+            Remove-Item -Path $env:EXTRACT_DIR -Recurse -Force
+          }
 
-      $solution = Get-ChildItem -Path $extractPath -Filter "INFIN8.GamingMode.sln" -Recurse -File
+          New-Item -ItemType Directory -Path $env:EXTRACT_DIR -Force | Out-Null
 
-      if (-not $solution) {
-        throw "Solution file not found inside ZIP."
-      }
+          Expand-Archive -LiteralPath $env:ZIP_PATH -DestinationPath $env:EXTRACT_DIR -Force
 
-      $projectRoot = $solution[0].Directory.FullName
+          $slns = @(Get-ChildItem -Path $env:EXTRACT_DIR -Filter $env:SOLUTION_NAME -Recurse -File |
+            Sort-Object { $_.FullName.Split('\').Length })
 
-      "PROJECT_ROOT=$projectRoot" | Out-File $env:GITHUB_ENV -Append
-      "SOLUTION_PATH=$($solution[0].FullName)" | Out-File $env:GITHUB_ENV -Append
+          if ($slns.Count -eq 0) {
+            throw "No $env:SOLUTION_NAME was found inside the extracted ZIP."
+          }
 
-      Write-Host "Project root: $projectRoot"
+          $sln = $slns[0]
+          $projectRoot = $sln.DirectoryName
 
-      $required = @(
-        "INFIN8.GamingMode.App.csproj",
-        "INFIN8.GamingMode.Core.csproj",
-        "INFIN8.GamingMode.UI.csproj",
-        "INFIN8.GamingMode.GameLibrary.csproj",
-        "INFIN8.GamingMode.Performance.csproj",
-        "INFIN8.GamingMode.Session.csproj",
-        "INFIN8.GamingMode.Monitoring.csproj",
-        "INFIN8.GamingMode.Controller.csproj",
-        "INFIN8.GamingMode.Tests.csproj"
-      )
+          "PROJECT_ROOT=$projectRoot" >> $env:GITHUB_ENV
+          "project_root=$projectRoot" >> $env:GITHUB_OUTPUT
 
-      foreach ($name in $required) {
-        $found = Get-ChildItem -Path $projectRoot -Filter $name -Recurse -File
-        if (-not $found) {
-          throw "Missing project file: $name"
-        }
-        Write-Host "Verified: $name"
-      }
+          $ws = $env:GITHUB_WORKSPACE
+          $rel = $projectRoot.Substring($ws.Length).TrimStart('\','/')
+          $rel = $rel -replace '\\', '/'
 
-      $wxs = Join-Path $projectRoot "installer\INFIN8.GamingMode.wxs"
+          "PROJECT_REL=$rel" >> $env:GITHUB_ENV
+          "project_rel=$rel" >> $env:GITHUB_OUTPUT
 
-      if (-not (Test-Path $wxs)) {
-        throw "WiX installer file not found: $wxs"
-      }
+          Write-Host "Extracted ZIP to: $env:EXTRACT_DIR"
+          Write-Host "Detected project root: $projectRoot"
+          Write-Host "Solution: $($sln.FullName)"
 
-  - name: Setup .NET
-    uses: actions/setup-dotnet@v4
-    with:
-      dotnet-version: "10.0.x"
+      - name: Validate referenced .csproj files
+        run: |
+          $projRoot = $env:PROJECT_ROOT
+          $slnPath = Join-Path $projRoot $env:SOLUTION_NAME
 
-  - name: Restore dependencies
-    run: dotnet restore "$env:SOLUTION_PATH"
+          if (-not (Test-Path $slnPath)) {
+            throw "Solution not found: $slnPath"
+          }
 
-  - name: Build solution
-    run: dotnet build "$env:SOLUTION_PATH" --configuration Release --no-restore
+          $sln = Get-Content -Path $slnPath -Raw
+          $csprojMatches = [regex]::Matches($sln, '"([^"]*\.csproj)"')
+          $missing = @()
 
-  - name: Run automated tests
-    run: dotnet test "$env:SOLUTION_PATH" --configuration Release --no-build --no-restore
+          foreach ($m in $csprojMatches) {
+            $rel = $m.Groups[1].Value -replace '/', '\'
+            $full = Join-Path $projRoot $rel
 
-  - name: Find application project
-    shell: pwsh
-    run: |
-      $app = Get-ChildItem -Path $env:PROJECT_ROOT -Filter "INFIN8.GamingMode.App.csproj" -Recurse -File | Select-Object -First 1
+            if (-not (Test-Path $full)) {
+              $missing += $rel
+            }
+          }
 
-      if (-not $app) {
-        throw "Application project not found."
-      }
+          if ($missing.Count -gt 0) {
+            throw "Referenced .csproj file(s) not found: $($missing -join ', ')"
+          }
 
-      "APP_PROJECT=$($app.FullName)" | Out-File $env:GITHUB_ENV -Append
+          Write-Host "All referenced .csproj files validated."
 
-  - name: Publish Windows x64 application
-    run: dotnet publish "$env:APP_PROJECT" --configuration Release --runtime win-x64 --self-contained false --no-restore -o "$env:GITHUB_WORKSPACE\publish"
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
 
-  - name: Create portable ZIP
-    shell: pwsh
-    run: |
-      $publish = "$env:GITHUB_WORKSPACE\publish"
+      - name: Restore NuGet dependencies
+        run: dotnet restore "$env:PROJECT_ROOT\$env:SOLUTION_NAME"
 
-      if (-not (Test-Path $publish) -or -not (Get-ChildItem $publish -Force)) {
-        throw "Publish directory is empty."
-      }
+      - name: Build solution in Release mode
+        run: dotnet build "$env:PROJECT_ROOT\$env:SOLUTION_NAME" --configuration ${{ env.CONFIGURATION }} --no-restore
 
-      Compress-Archive -Path "$publish\*" -DestinationPath "$env:GITHUB_WORKSPACE\INFIN8-GamingMode-Portable-win-x64.zip" -Force
+      - name: Run automated tests
+        run: dotnet test "$env:PROJECT_ROOT\$env:SOLUTION_NAME" --configuration ${{ env.CONFIGURATION }} --no-restore --verbosity normal
 
-  - name: Install WiX Toolset
-    shell: pwsh
-    run: |
-      dotnet tool install --global wix --version 4.0.0
+      - name: Publish Windows x64 application
+        run: dotnet publish "$env:PROJECT_ROOT\$env:SOLUTION_NAME" --configuration ${{ env.CONFIGURATION }} -r ${{ env.RUNTIME }} /p:SelfContained=true /p:PublishSingleFile=true -o "$env:PROJECT_ROOT\$env:PUBLISH_DIR_NAME"
 
-      $wix = "$env:USERPROFILE\.dotnet\tools\wix.exe"
+      - name: Create portable ZIP package
+        run: |
+          $publishPath = Join-Path $env:PROJECT_ROOT $env:PUBLISH_DIR_NAME
+          $zipDest = Join-Path $env:PROJECT_ROOT $env:PORTABLE_ZIP_NAME
 
-      if (-not (Test-Path $wix)) {
-        throw "WiX installation failed."
-      }
+          if (-not (Test-Path $publishPath)) {
+            throw "Publish directory not found: $publishPath"
+          }
 
-      & $wix --version
+          if (-not (Get-ChildItem -Path $publishPath -Force)) {
+            throw "Publish directory is empty."
+          }
 
-  - name: Build MSI installer
-    shell: pwsh
-    run: |
-      $wix = "$env:USERPROFILE\.dotnet\tools\wix.exe"
-      $installer = Join-Path $env:PROJECT_ROOT "installer\INFIN8.GamingMode.wxs"
-      $output = "$env:GITHUB_WORKSPACE\msi\publish"
+          Remove-Item -Path $zipDest -Force -ErrorAction SilentlyContinue
 
-      New-Item -ItemType Directory -Path $output -Force | Out-Null
+          Compress-Archive -Path "$publishPath\*" -DestinationPath $zipDest -Force
 
-      & $wix build $installer -o "$output\INFIN8-GamingMode-Setup-x64.msi"
+          Write-Host "Portable ZIP created: $zipDest"
 
-      if ($LASTEXITCODE -ne 0) {
-        throw "MSI build failed."
-      }
+      - name: Prepare WiX installer project
+        run: |
+          $outputName = $env:MSI_NAME -replace '\.msi$', ''
+          $wixSourcePath = Join-Path $env:PROJECT_ROOT $env:WIX_SOURCE
 
-  - name: Upload Portable ZIP
-    uses: actions/upload-artifact@v4
-    with:
-      name: INFIN8-GamingMode-Portable-win-x64
-      path: INFIN8-GamingMode-Portable-win-x64.zip
-      if-no-files-found: error
-      retention-days: 14
+          if (-not (Test-Path $wixSourcePath)) {
+            throw "WiX source file not found: $wixSourcePath"
+          }
 
-  - name: Upload MSI Installer
-    uses: actions/upload-artifact@v4
-    with:
-      name: INFIN8-GamingMode-Setup-x64
-      path: msi/publish/*.msi
-      if-no-files-found: error
-      retention-days: 14
+          $wixproj = @"
+          <Project Sdk="WixToolset.Sdk/4.0.0">
+            <PropertyGroup>
+              <OutputType>Package</OutputType>
+              <OutputName>$outputName</OutputName>
+              <PlatformTarget>x64</PlatformTarget>
+            </PropertyGroup>
+            <ItemGroup>
+              <Compile Include="$env:WIX_SOURCE" />
+            </ItemGroup>
+          </Project>
+          "@
+
+          $wixProjectPath = Join-Path $env:PROJECT_ROOT $env:WIX_PROJECT
+
+          Set-Content -Path $wixProjectPath -Value $wixproj -Encoding UTF8
+
+          Write-Host "Created WiX project: $wixProjectPath"
+
+      - name: Build MSI installer (WiX v4)
+        run: dotnet build "$env:PROJECT_ROOT\$env:WIX_PROJECT" --configuration ${{ env.CONFIGURATION }}
+
+      - name: Locate produced MSI installer
+        id: locate-msi
+        run: |
+          $msi = Get-ChildItem -Path $env:PROJECT_ROOT -Filter "*.msi" -Recurse -File |
+            Where-Object { $_.FullName -notmatch '\\obj\\|\\bin\\' } |
+            Select-Object -First 1
+
+          if (-not $msi) {
+            throw "No MSI installer was produced by the WiX build."
+          }
+
+          $rel = $msi.FullName.Substring($env:GITHUB_WORKSPACE.Length).TrimStart('\','/')
+          $rel = $rel -replace '\\', '/'
+
+          "MSI_REL=$rel" >> $env:GITHUB_ENV
+          "msi_rel=$rel" >> $env:GITHUB_OUTPUT
+
+          Write-Host "MSI installer: $($msi.FullName)"
+
+      - name: Upload Portable ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: INFIN8-GamingMode-Portable-win-x64
+          path: ${{ env.PROJECT_REL }}/${{ env.PORTABLE_ZIP_NAME }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload MSI installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: INFIN8-GamingMode-Setup-x64
+          path: ${{ env.MSI_REL }}
+          if-no-files-found: error
+          retention-days: 30
