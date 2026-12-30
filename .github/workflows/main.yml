@@ -1,0 +1,57 @@
+name: Build Windows Application
+
+  on:
+    push:
+      branches: [ master, main ]
+    pull_request:
+      branches: [ master, main ]
+
+  jobs:
+    build:
+      runs-on: windows-latest
+
+      steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Restore dependencies
+        run: dotnet restore INFIN8.GamingMode.sln
+
+      - name: Build solution
+        run: dotnet build INFIN8.GamingMode.sln --configuration Release --no-…
+
+      - name: Run automated tests
+        run: dotnet test INFIN8.GamingMode.sln --configuration Release --no-r…
+
+      - name: Publish portable application
+        run: dotnet publish INFIN8.GamingMode.sln --configuration Release -o …
+
+      - name: Create portable ZIP artifact
+        run: Compress-Archive -Path "publish\*" -DestinationPath "INFIN8-Gami…
+
+      - name: Install WiX Toolset
+        run: |
+          winget install WiXToolset.WiX39 --accept-package-agreements --accep…
+          # WiX v4 via NuGet (simpler for CI)
+          dotnet new install WixToolset.Sdk::4.0.0
+
+      - name: Build MSI installer
+        run: |
+          dotnet tool install --global wix --version 4.0.0
+          wix build installer/INFIN8.GamingMode.wxs -o msi/publish/INFIN8-Gam…
+
+      - name: Upload Portable ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: INFIN8-GamingMode-Portable-win-x64
+          path: INFIN8-GamingMode-Portable-win-x64.zip
+
+      - name: Upload MSI installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: INFIN8-GamingMode-Setup-x64
+          path: msi/publish/*.msi
