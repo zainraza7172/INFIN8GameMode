@@ -20,59 +20,98 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup .NET
+      - name: Setup .NET 10
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
 
-      - name: Find valid solution
-        id: project
+      - name: Extract project ZIP
         shell: pwsh
         run: |
           $workspace = $env:GITHUB_WORKSPACE
+          $zip = Join-Path $workspace "INFIN8-GamingMode-GitHub-Upload.zip"
+          $extract = Join-Path $workspace "_project_source"
 
-          $solutions = @(
-            Get-ChildItem $workspace -Filter $env:SOLUTION_NAME -Recurse -File |
+          if (-not (Test-Path $zip)) {
+            throw "Project ZIP not found: $zip"
+          }
+
+          if (Test-Path $extract) {
+            Remove-Item $extract -Recurse -Force
+          }
+
+          New-Item -ItemType Directory -Path $extract -Force | Out-Null
+          Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
+
+          Write-Host "ZIP extracted successfully."
+          Get-ChildItem $extract -Force
+
+      - name: Find complete solution
+        shell: pwsh
+        run: |
+          $workspace = $env:GITHUB_WORKSPACE
+          $solutions = Get-ChildItem $workspace -Filter $env:SOLUTION_NAME -Recurse -File |
             Where-Object {
-              $_.FullName -notmatch '\\.git\\|\\bin\\|\\obj\\'
+              $_.FullName -notmatch '[\\/](\.git|bin|obj)[\\/]'
             }
-          )
 
           $selected = $null
 
           foreach ($solution in $solutions) {
             $content = Get-Content $solution.FullName -Raw
-            $references = [regex]::Matches($content, '"([^"]+\.csproj)"')
+            $references = [regex]::Matches(
+              $content,
+              '"([^"]+\.csproj)"'
+            )
+
+            if ($references.Count -eq 0) {
+              continue
+            }
+
             $missing = @()
 
             foreach ($reference in $references) {
               $relative = $reference.Groups[1].Value -replace '/', '\'
-              $fullPath = Join-Path $solution.DirectoryName $relative
+              $projectPath = Join-Path $solution.DirectoryName $relative
 
-              if (-not (Test-Path $fullPath)) {
+              if (-not (Test-Path $projectPath)) {
                 $missing += $relative
               }
             }
 
-            if ($references.Count -gt 0 -and $missing.Count -eq 0) {
+            if ($missing.Count -eq 0) {
               $selected = $solution
               break
             }
+
+            Write-Host "Incomplete solution: $($solution.FullName)"
+            $missing | ForEach-Object { Write-Host "Missing: $_" }
           }
 
           if (-not $selected) {
-            throw "No complete solution found. Check repository source files and ZIP contents."
+            Write-Host "Available solution files:"
+            $solutions | ForEach-Object { Write-Host $_.FullName }
+            throw "No complete solution found inside the extracted ZIP."
           }
 
-          "PROJECT_ROOT=$($selected.DirectoryName)" >> $env:GITHUB_ENV
+          $root = $selected.DirectoryName
+          $app = Join-Path $root "src\INFIN8.GamingMode.App\INFIN8.GamingMode.App.csproj"
+
+          if (-not (Test-Path $app)) {
+            throw "Application project not found: $app"
+          }
+
+          "PROJECT_ROOT=$root" >> $env:GITHUB_ENV
+          "SOLUTION_PATH=$($selected.FullName)" >> $env:GITHUB_ENV
+          "APP_PROJECT=$app" >> $env:GITHUB_ENV
 
           Write-Host "Selected solution: $($selected.FullName)"
+          Write-Host "Application project: $app"
 
       - name: Restore dependencies
         shell: pwsh
         run: |
-          dotnet restore "$env:PROJECT_ROOT\$env:SOLUTION_NAME"
-
+          dotnet restore "$env:SOLUTION_PATH"
           if ($LASTEXITCODE -ne 0) {
             throw "Restore failed."
           }
@@ -80,7 +119,9 @@ jobs:
       - name: Build solution
         shell: pwsh
         run: |
-          dotnet build "$env:PROJECT_ROOT\$env:SOLUTION_NAME" -c $env:CONFIGURATION --no-restore
+          dotnet build "$env:SOLUTION_PATH" `
+            --configuration $env:CONFIGURATION `
+            --no-restore
 
           if ($LASTEXITCODE -ne 0) {
             throw "Build failed."
@@ -89,7 +130,10 @@ jobs:
       - name: Run tests
         shell: pwsh
         run: |
-          dotnet test "$env:PROJECT_ROOT\$env:SOLUTION_NAME" -c $env:CONFIGURATION --no-build --no-restore
+          dotnet test "$env:SOLUTION_PATH" `
+            --configuration $env:CONFIGURATION `
+            --no-build `
+            --no-restore
 
           if ($LASTEXITCODE -ne 0) {
             throw "Tests failed."
@@ -98,35 +142,39 @@ jobs:
       - name: Publish Windows application
         shell: pwsh
         run: |
-          $publish = Join-Path $env:PROJECT_ROOT "publish"
+          $publish = Join-Path $env:GITHUB_WORKSPACE "publish"
 
-          dotnet publish "$env:PROJECT_ROOT\$env:SOLUTION_NAME" -c $env:CONFIGURATION -r $env:RUNTIME --self-contained true -p:PublishSingleFile=true -o $publish
+          dotnet publish "$env:APP_PROJECT" `
+            --configuration $env:CONFIGURATION `
+            --runtime $env:RUNTIME `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -o $publish
 
           if ($LASTEXITCODE -ne 0) {
             throw "Publish failed."
           }
 
+          if (-not (Test-Path $publish)) {
+            throw "Publish output folder not found."
+          }
+
       - name: Create portable ZIP
         shell: pwsh
         run: |
-          $publish = Join-Path $env:PROJECT_ROOT "publish"
-          $zip = Join-Path $env:PROJECT_ROOT "INFIN8-GamingMode-Portable-win-x64.zip"
+          $publish = Join-Path $env:GITHUB_WORKSPACE "publish"
+          $zip = Join-Path $env:GITHUB_WORKSPACE "INFIN8-GamingMode-Portable-win-x64.zip"
 
           Compress-Archive -Path "$publish\*" -DestinationPath $zip -Force
 
           if (-not (Test-Path $zip)) {
-            throw "Portable ZIP not created."
+            throw "Portable ZIP was not created."
           }
 
-          $relative = $zip.Substring($env:GITHUB_WORKSPACE.Length).TrimStart('\','/')
-          $relative = $relative -replace '\\','/'
-
-          "ZIP_PATH=$relative" >> $env:GITHUB_ENV
-
-      - name: Upload Portable ZIP
+      - name: Upload portable build
         uses: actions/upload-artifact@v4
         with:
           name: INFIN8-GamingMode-Portable-win-x64
-          path: ${{ env.ZIP_PATH }}
+          path: INFIN8-GamingMode-Portable-win-x64.zip
           if-no-files-found: error
           retention-days: 30
