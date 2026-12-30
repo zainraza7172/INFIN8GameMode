@@ -30,6 +30,7 @@ jobs:
       SOURCE_ARCHIVE: INFIN8-GamingMode-Source-Fixed-v3.zip
       SOURCE_DIR: _project_source
       CONFIGURATION: Release
+      RUNTIME: win-x64
 
     steps:
       - name: Checkout repository
@@ -39,6 +40,12 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
+
+      - name: Show .NET SDK
+        shell: pwsh
+        run: |
+          dotnet --info
+          dotnet --list-sdks
 
       - name: Extract project source ZIP
         shell: pwsh
@@ -67,13 +74,17 @@ jobs:
           }
 
           $sourceRoot = $solution.Directory.FullName
-          "SOURCE_ROOT=$sourceRoot" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+          "SOURCE_ROOT=$sourceRoot" |
+            Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Verify project files
         shell: pwsh
         run: |
           $solution = Join-Path $env:SOURCE_ROOT "INFIN8.GamingMode.sln"
-          $app = Join-Path $env:SOURCE_ROOT "src/INFIN8.GamingMode.UI/INFIN8.GamingMode.UI.csproj"
+
+          $app = Join-Path $env:SOURCE_ROOT `
+            "src/INFIN8.GamingMode.UI/INFIN8.GamingMode.UI.csproj"
 
           if (-not (Test-Path $solution)) {
             throw "Solution file missing."
@@ -83,19 +94,25 @@ jobs:
             throw "UI project missing: $app"
           }
 
-          "SOLUTION_FILE=$solution" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-          "APP_PROJECT=$app" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "SOLUTION_FILE=$solution" |
+            Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Restore solution
+          "APP_PROJECT=$app" |
+            Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Restore solution for Windows x64
         shell: pwsh
         run: |
-          dotnet restore "$env:SOLUTION_FILE"
+          dotnet restore "$env:SOLUTION_FILE" `
+            --runtime $env:RUNTIME `
+            --verbosity minimal
 
       - name: Build solution
         shell: pwsh
         run: |
           dotnet build "$env:SOLUTION_FILE" `
             --configuration $env:CONFIGURATION `
+            --runtime $env:RUNTIME `
             --no-restore `
             --verbosity minimal
 
@@ -106,7 +123,7 @@ jobs:
 
           dotnet publish "$env:APP_PROJECT" `
             --configuration $env:CONFIGURATION `
-            --runtime win-x64 `
+            --runtime $env:RUNTIME `
             --self-contained true `
             --no-restore `
             --output $publishDir `
@@ -124,12 +141,15 @@ jobs:
           }
 
           Write-Host "EXE generated successfully:"
-          $exe | ForEach-Object { Write-Host $_.FullName }
+          $exe | ForEach-Object {
+            Write-Host $_.FullName
+          }
 
       - name: Create portable ZIP
         shell: pwsh
         run: |
-          $zip = Join-Path $env:GITHUB_WORKSPACE "INFIN8-GamingMode-Portable-win-x64.zip"
+          $zip = Join-Path $env:GITHUB_WORKSPACE `
+            "INFIN8-GamingMode-Portable-win-x64.zip"
 
           if (Test-Path $zip) {
             Remove-Item $zip -Force
@@ -139,6 +159,10 @@ jobs:
             -Path "publish/*" `
             -DestinationPath $zip `
             -CompressionLevel Optimal
+
+          if (-not (Test-Path $zip)) {
+            throw "Portable ZIP creation failed."
+          }
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
