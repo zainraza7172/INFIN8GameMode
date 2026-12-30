@@ -36,7 +36,6 @@ jobs:
       - name: Install WiX Toolset
         run: |
           winget install WiXToolset.WiX39 --accept-package-agreements --accep…
-          # WiX v4 via NuGet (simpler for CI)
           dotnet new install WixToolset.Sdk::4.0.0
 
       - name: Build MSI installer
