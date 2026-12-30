@@ -1,56 +1,207 @@
-name: Build Windows Application
+steps:
+  - name: Checkout repository
+    uses: actions/checkout@v4
 
-on:
-    push:
-      branches: [ master, main ]
-    pull_request:
-      branches: [ master, main ]
+  - name: Locate and extract project ZIP
+    shell: pwsh
+    run: |
+      Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-jobs:
-    build:
-      runs-on: windows-latest
+      $workspace = $env:GITHUB_WORKSPACE
+      $zipFiles = Get-ChildItem -Path $workspace -Filter "*.zip" -File
 
-      steps:
-      - uses: actions/checkout@v4
+      if (-not $zipFiles) {
+          throw "No ZIP archive found in repository root."
+      }
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
+      $candidates = @()
 
-      - name: Restore dependencies
-        run: dotnet restore INFIN8.GamingMode.sln
+      foreach ($zip in $zipFiles) {
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zip.FullName)
 
-      - name: Build solution
-        run: dotnet build INFIN8.GamingMode.sln --configuration Release --no-…
+          try {
+              $entries = @($archive.Entries | ForEach-Object { $_.FullName })
 
-      - name: Run automated tests
-        run: dotnet test INFIN8.GamingMode.sln --configuration Release --no-r…
+              $hasSolution = $entries | Where-Object {
+                  $_ -match '(^|/)INFIN8\.GamingMode\.sln$'
+              }
 
-      - name: Publish portable application
-        run: dotnet publish INFIN8.GamingMode.sln --configuration Release -o …
+              $hasApp = $entries | Where-Object {
+                  $_ -match '(^|/)INFIN8\.GamingMode\.App\.csproj$'
+              }
 
-      - name: Create portable ZIP artifact
-        run: Compress-Archive -Path "publish\*" -DestinationPath "INFIN8-Gami…
+              if ($hasSolution -and $hasApp) {
+                  $candidates += $zip
+              }
+          }
+          finally {
+              $archive.Dispose()
+          }
+      }
 
-      - name: Install WiX Toolset
-        run: |
-          winget install WiXToolset.WiX39 --accept-package-agreements --accep…
-          dotnet new install WixToolset.Sdk::4.0.0
+      if ($candidates.Count -eq 0) {
+          throw "No ZIP containing INFIN8.GamingMode.sln and INFIN8.GamingMode.App.csproj was found. Check the uploaded ZIP."
+      }
 
-      - name: Build MSI installer
-        run: |
-          dotnet tool install --global wix --version 4.0.0
-          wix build installer/INFIN8.GamingMode.wxs -o msi/publish/INFIN8-Gam…
+      if ($candidates.Count -gt 1) {
+          throw "Multiple valid project ZIPs found. Keep only the intended project ZIP in the repository root."
+      }
 
-      - name: Upload Portable ZIP artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: INFIN8-GamingMode-Portable-win-x64
-          path: INFIN8-GamingMode-Portable-win-x64.zip
+      $selectedZip = $candidates[0]
+      Write-Host "Selected archive: $($selectedZip.Name)"
 
-      - name: Upload MSI installer artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: INFIN8-GamingMode-Setup-x64
-          path: msi/publish/*.msi
+      $extractPath = Join-Path $workspace "extracted-project"
+
+      if (Test-Path $extractPath) {
+          Remove-Item $extractPath -Recurse -Force
+      }
+
+      Expand-Archive -LiteralPath $selectedZip.FullName -DestinationPath $extractPath -Force
+
+      $solutions = @(Get-ChildItem -Path $extractPath -Filter "INFIN8.GamingMode.sln" -Recurse -File)
+
+      if ($solutions.Count -ne 1) {
+          throw "Expected exactly one INFIN8.GamingMode.sln. Found: $($solutions.Count)"
+      }
+
+      $projectRoot = $solutions[0].Directory.FullName
+      "PROJECT_ROOT=$projectRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+      "SOLUTION_PATH=$($solutions[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      Write-Host "Project root: $projectRoot"
+
+      $requiredProjects = @(
+          "INFIN8.GamingMode.App.csproj",
+          "INFIN8.GamingMode.Core.csproj",
+          "INFIN8.GamingMode.UI.csproj",
+          "INFIN8.GamingMode.GameLibrary.csproj",
+          "INFIN8.GamingMode.Performance.csproj",
+          "INFIN8.GamingMode.Session.csproj",
+          "INFIN8.GamingMode.Monitoring.csproj",
+          "INFIN8.GamingMode.Controller.csproj",
+          "INFIN8.GamingMode.Tests.csproj"
+      )
+
+      foreach ($project in $requiredProjects) {
+          $found = Get-ChildItem -Path $projectRoot -Filter $project -Recurse -File
+
+          if (-not $found) {
+              throw "Required project missing from ZIP: $project"
+          }
+
+          Write-Host "Verified: $project"
+      }
+
+      if (-not (Test-Path (Join-Path $projectRoot "installer\INFIN8.GamingMode.wxs"))) {
+          throw "WiX installer file is missing: installer/INFIN8.GamingMode.wxs"
+      }
+
+  - name: Setup .NET SDK
+    uses: actions/setup-dotnet@v4
+    with:
+      dotnet-version: '10.0.x'
+
+  - name: Display .NET information
+    run: dotnet --info
+
+  - name: Restore dependencies
+    shell: pwsh
+    run: dotnet restore "$env:SOLUTION_PATH"
+
+  - name: Build solution
+    shell: pwsh
+    run: dotnet build "$env:SOLUTION_PATH" --configuration Release --no-restore
+
+  - name: Run automated tests
+    shell: pwsh
+    run: dotnet test "$env:SOLUTION_PATH" --configuration Release --no-build --no-restore
+
+  - name: Locate application project
+    shell: pwsh
+    run: |
+      $app = Get-ChildItem -Path $env:PROJECT_ROOT -Filter "INFIN8.GamingMode.App.csproj" -Recurse -File |
+          Select-Object -First 1
+
+      if (-not $app) {
+          throw "Application project not found."
+      }
+
+      "APP_PROJECT=$($app.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+  - name: Publish Windows x64 application
+    shell: pwsh
+    run: |
+      dotnet publish "$env:APP_PROJECT" `
+        --configuration Release `
+        --runtime win-x64 `
+        --self-contained false `
+        --no-restore `
+        -o "$env:GITHUB_WORKSPACE\publish"
+
+  - name: Create portable ZIP
+    shell: pwsh
+    run: |
+      $publishPath = "$env:GITHUB_WORKSPACE\publish"
+      $zipPath = "$env:GITHUB_WORKSPACE\INFIN8-GamingMode-Portable-win-x64.zip"
+
+      if (-not (Test-Path $publishPath) -or
+          -not (Get-ChildItem $publishPath -Force)) {
+          throw "Publish output is empty."
+      }
+
+      Compress-Archive -Path "$publishPath\*" -DestinationPath $zipPath -Force
+
+  - name: Install WiX Toolset
+    shell: pwsh
+    run: |
+      dotnet tool install --global wix --version 4.0.0
+
+      $toolPath = "$env:USERPROFILE\.dotnet\tools"
+      $env:PATH = "$toolPath;$env:PATH"
+
+      if (-not (Test-Path "$toolPath\wix.exe")) {
+          throw "WiX executable was not installed."
+      }
+
+      wix --version
+
+  - name: Build MSI installer
+    shell: pwsh
+    run: |
+      $installerFile = Join-Path $env:PROJECT_ROOT "installer\INFIN8.GamingMode.wxs"
+      $msiDirectory = "$env:GITHUB_WORKSPACE\msi\publish"
+      $msiFile = Join-Path $msiDirectory "INFIN8-GamingMode-Setup-x64.msi"
+
+      New-Item -ItemType Directory -Path $msiDirectory -Force | Out-Null
+
+      Push-Location $env:PROJECT_ROOT
+      try {
+          & "$env:USERPROFILE\.dotnet\tools\wix.exe" build $installerFile -o $msiFile
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "WiX MSI build failed."
+          }
+      }
+      finally {
+          Pop-Location
+      }
+
+      if (-not (Test-Path $msiFile)) {
+          throw "MSI installer was not generated."
+      }
+
+  - name: Upload Portable ZIP artifact
+    uses: actions/upload-artifact@v4
+    with:
+      name: INFIN8-GamingMode-Portable-win-x64
+      path: INFIN8-GamingMode-Portable-win-x64.zip
+      if-no-files-found: error
+      retention-days: 14
+
+  - name: Upload MSI installer artifact
+    uses: actions/upload-artifact@v4
+    with:
+      name: INFIN8-GamingMode-Setup-x64
+      path: msi/publish/*.msi
+      if-no-files-found: error
+      retention-days: 14
