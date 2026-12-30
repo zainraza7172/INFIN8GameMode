@@ -5,12 +5,10 @@ on:
     branches:
       - main
       - master
-
   pull_request:
     branches:
       - main
       - master
-
   workflow_dispatch:
 
 permissions:
@@ -22,87 +20,111 @@ concurrency:
 
 jobs:
   build:
-    name: Build, Test and Publish Windows x64
+    name: Restore, Build, Test and Publish
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
 
     env:
-      SOLUTION_FILE: INFIN8.GamingMode.sln
-      APP_PROJECT: src/INFIN8.GamingMode.UI/INFIN8.GamingMode.UI.csproj
-      TEST_PROJECT: tests/INFIN8.GamingMode.Tests/INFIN8.GamingMode.Tests.csproj
+      SOURCE_ARCHIVE: INFIN8-GamingMode-GitHub-Upload.zip
+      SOURCE_DIR: _project_source
       CONFIGURATION: Release
-      DOTNET_VERSION: 10.0.x
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install .NET 10
+      - name: Setup .NET 10
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
 
-      - name: Verify project structure
+      - name: Extract project source ZIP
         shell: pwsh
         run: |
-          $required = @(
-            $env:SOLUTION_FILE,
-            $env:APP_PROJECT,
-            $env:TEST_PROJECT
-          )
+          $archive = Join-Path $env:GITHUB_WORKSPACE $env:SOURCE_ARCHIVE
+          $destination = Join-Path $env:GITHUB_WORKSPACE $env:SOURCE_DIR
 
-          foreach ($file in $required) {
+          if (-not (Test-Path -LiteralPath $archive)) {
+            Write-Host "ZIP files found in repository root:"
+            Get-ChildItem -Path $env:GITHUB_WORKSPACE -Filter "*.zip" -File |
+              ForEach-Object { Write-Host $_.Name }
+            throw "Source archive not found: $env:SOURCE_ARCHIVE"
+          }
+
+          if (Test-Path -LiteralPath $destination) {
+            Remove-Item -LiteralPath $destination -Recurse -Force
+          }
+
+          New-Item -ItemType Directory -Path $destination -Force | Out-Null
+          Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force
+
+          $solution = Get-ChildItem -Path $destination -Filter "INFIN8.GamingMode.sln" -File -Recurse | Select-Object -First 1
+          if (-not $solution) {
+            throw "INFIN8.GamingMode.sln was not found inside the source ZIP."
+          }
+
+          $sourceRoot = $solution.Directory.FullName
+          "SOURCE_ROOT=$sourceRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Extracted source root: $sourceRoot"
+          Write-Host "Project files found:"
+          Get-ChildItem -Path $sourceRoot -Filter "*.csproj" -File -Recurse |
+            ForEach-Object { Write-Host $_.FullName }
+
+      - name: Verify solution, UI and test projects
+        shell: pwsh
+        run: |
+          $solution = Join-Path $env:SOURCE_ROOT "INFIN8.GamingMode.sln"
+          $uiProject = Join-Path $env:SOURCE_ROOT "src/INFIN8.GamingMode.UI/INFIN8.GamingMode.UI.csproj"
+          $testProject = Join-Path $env:SOURCE_ROOT "tests/INFIN8.GamingMode.Tests/INFIN8.GamingMode.Tests.csproj"
+
+          foreach ($file in @($solution, $uiProject, $testProject)) {
             if (-not (Test-Path -LiteralPath $file)) {
-              Write-Host "Missing file: $file"
-              Write-Host "Available project files:"
-              Get-ChildItem -Path . -Filter "*.csproj" -Recurse |
-                ForEach-Object { Write-Host $_.FullName }
-              throw "Required project file not found: $file"
+              throw "Required file missing after extraction: $file"
             }
           }
 
-          Write-Host "All required project files found."
+          "SOLUTION_FILE=$solution" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "APP_PROJECT=$uiProject" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TEST_PROJECT=$testProject" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Restore dependencies
-        run: dotnet restore "${{ env.SOLUTION_FILE }}" --verbosity minimal
+      - name: Restore solution
+        shell: pwsh
+        run: dotnet restore "$env:SOLUTION_FILE" --verbosity minimal
 
       - name: Build solution
-        run: dotnet build "${{ env.SOLUTION_FILE }}" --configuration Release --no-restore --verbosity minimal
+        shell: pwsh
+        run: dotnet build "$env:SOLUTION_FILE" --configuration $env:CONFIGURATION --no-restore --verbosity minimal
 
       - name: Run automated tests
-        run: dotnet test "${{ env.TEST_PROJECT }}" --configuration Release --no-build --no-restore --logger "console;verbosity=normal"
+        shell: pwsh
+        run: dotnet test "$env:TEST_PROJECT" --configuration $env:CONFIGURATION --no-build --no-restore --logger "console;verbosity=normal"
 
-      - name: Publish Windows x64 application
-        run: >-
-          dotnet publish "${{ env.APP_PROJECT }}"
-          --configuration Release
-          --runtime win-x64
-          --self-contained true
-          --no-restore
-          --output "${{ github.workspace }}/publish"
-          -p:PublishSingleFile=true
-          -p:IncludeNativeLibrariesForSelfExtract=true
-          -p:EnableWindowsTargeting=true
-
-      - name: Verify published application
+      - name: Publish Windows x64 WPF application
         shell: pwsh
         run: |
           $publishDir = Join-Path $env:GITHUB_WORKSPACE "publish"
+          dotnet publish "$env:APP_PROJECT" `
+            --configuration $env:CONFIGURATION `
+            --runtime win-x64 `
+            --self-contained true `
+            --no-restore `
+            --output $publishDir `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableWindowsTargeting=true
 
-          if (-not (Test-Path -LiteralPath $publishDir)) {
-            throw "Publish directory was not created."
+      - name: Verify published EXE
+        shell: pwsh
+        run: |
+          $publishDir = Join-Path $env:GITHUB_WORKSPACE "publish"
+          $executables = @(Get-ChildItem -Path $publishDir -Filter "*.exe" -File -ErrorAction SilentlyContinue)
+
+          if ($executables.Count -eq 0) {
+            throw "Publish completed but no EXE was found in $publishDir"
           }
 
-          $exe = Get-ChildItem -Path $publishDir -Filter "*.exe" -File
-
-          if (-not $exe) {
-            throw "No EXE was generated."
-          }
-
-          Write-Host "Published EXE:"
-          $exe | ForEach-Object {
-            Write-Host $_.FullName
-          }
+          Write-Host "Published executable(s):"
+          $executables | ForEach-Object { Write-Host $_.Name }
 
       - name: Create portable ZIP
         shell: pwsh
@@ -114,16 +136,14 @@ jobs:
             Remove-Item -LiteralPath $zipPath -Force
           }
 
-          Compress-Archive `
-            -Path "$publishDir/*" `
-            -DestinationPath $zipPath `
-            -CompressionLevel Optimal
+          Compress-Archive -Path (Join-Path $publishDir "*") `
+            -DestinationPath $zipPath -CompressionLevel Optimal
 
           if (-not (Test-Path -LiteralPath $zipPath)) {
-            throw "Portable ZIP creation failed."
+            throw "Portable ZIP was not created."
           }
 
-      - name: Upload Windows build
+      - name: Upload Windows x64 build artifact
         uses: actions/upload-artifact@v4
         with:
           name: INFIN8-GamingMode-Portable-win-x64
